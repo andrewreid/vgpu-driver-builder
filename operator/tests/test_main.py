@@ -84,6 +84,137 @@ def test_kopf_login_falls_back_to_client_login(monkeypatch):
     )
 
 
+@pytest.fixture
+def node_watch(monkeypatch):
+    scheduled = []
+    memos = {}
+    api = MagicMock()
+    images = MagicMock(return_value=[
+        {"metadata": {"name": "all"}},
+        {"metadata": {"name": "gpu"}, "spec": {"flatcar": {
+            "nodeSelector": {"pool": "gpu", "arch": "amd64"},
+        }}},
+        {"metadata": {"name": "cpu"}, "spec": {"flatcar": {"nodeSelector": {"pool": "cpu"}}}},
+        {"metadata": {"name": "disabled"}, "spec": {"flatcar": {"discoverFromNodes": False}}},
+    ])
+
+    def timer(interval, callback, args):
+        return SimpleNamespace(start=lambda: scheduled.append(lambda: callback(*args)))
+
+    def observe(node, event_type="MODIFIED"):
+        name = node["metadata"]["name"]
+        memo = memos.setdefault(name, _main.kopf.Memo())
+        if event_type == "DELETED":
+            del memos[name]
+        _main.on_node_event({"type": event_type, "object": node}, memo=memo, logger=MagicMock())
+
+    def flush():
+        assert len(scheduled) == 1
+        scheduled.pop()()
+        patches = api.patch_cluster_custom_object.call_args_list
+        api.reset_mock()
+        return [patch.args[3] for patch in patches]
+
+    monkeypatch.setattr(_main, "Timer", timer)
+    monkeypatch.setattr(_main, "_pending_node_changes", [])
+    monkeypatch.setattr(_main, "_load_k8s_config", lambda: None)
+    monkeypatch.setattr(_main.client, "CustomObjectsApi", lambda: api)
+    monkeypatch.setattr(_main._crd, "list_vgpu_driver_images", images)
+    return SimpleNamespace(observe=observe, flush=flush, scheduled=scheduled, images=images)
+
+
+def _node(*, name="node-1", pool="gpu", os_image="Flatcar Container Linux 4757.2.5", labels=None):
+    return {
+        "metadata": {"name": name, "labels": {"pool": pool, "arch": "amd64", **(labels or {})}},
+        "status": {"nodeInfo": {"osImage": os_image}},
+    }
+
+
+def test_node_watch_ignores_heartbeats_and_snapshot_annotations(node_watch):
+    node_watch.observe(_node(), None)  # Initial list (also used on watch reconnect).
+    assert node_watch.flush() == ["all", "gpu"]
+    node_watch.images.reset_mock()
+
+    heartbeat = _node()
+    heartbeat["status"]["conditions"] = [
+        {"type": "Ready", "lastHeartbeatTime": "2026-12-18T00:00:00Z"},
+    ]
+    node_watch.observe(heartbeat)
+    snapshot = _node()
+    snapshot["metadata"]["annotations"] = {
+        "etcd.rke2.cattle.io/local-snapshots-timestamp": "2026-12-18T00:00:01Z",
+    }
+    snapshot["metadata"]["resourceVersion"] = "1234"
+    node_watch.observe(snapshot)
+    node_watch.observe(snapshot, None)
+
+    assert not node_watch.scheduled
+    node_watch.images.assert_not_called()
+
+
+def test_node_watch_ignores_labels_that_do_not_change_version_or_eligibility(node_watch):
+    node_watch.observe(_node(), "ADDED")
+    assert node_watch.flush() == ["all", "gpu"]
+
+    node_watch.observe(_node(labels={
+        "feature.node.kubernetes.io/system-os_release.VERSION_ID": "4757.2.5",
+        "unrelated": "changed",
+    }))
+
+    assert node_watch.flush() == []
+
+
+@pytest.mark.parametrize("version_label", [False, True])
+def test_node_watch_reconciles_when_detected_flatcar_version_changes(node_watch, version_label):
+    node_watch.observe(_node(), "ADDED")
+    assert node_watch.flush() == ["all", "gpu"]
+
+    if version_label:
+        update = _node(labels={"feature.node.kubernetes.io/system-os_release.VERSION_ID": "4757.2.6"})
+    else:
+        update = _node(os_image="Flatcar Container Linux 4757.2.6")
+    node_watch.observe(update)
+    node_watch.observe(update)  # A heartbeat must not suppress the pending change.
+
+    assert node_watch.flush() == ["all", "gpu"]
+
+
+def test_node_watch_reconciles_images_that_gain_or_lose_a_matching_node(node_watch):
+    node_watch.observe(_node(), "ADDED")
+    assert node_watch.flush() == ["all", "gpu"]
+
+    node_watch.observe(_node(pool="cpu"))
+
+    assert node_watch.flush() == ["gpu", "cpu"]
+
+
+def test_node_watch_reconciles_eligible_additions_and_deletions(node_watch):
+    node_watch.observe(_node(), "ADDED")
+    assert node_watch.flush() == ["all", "gpu"]
+
+    second = _node(name="node-2")
+    node_watch.observe(second, "ADDED")  # Same version, different observed node count.
+    assert node_watch.flush() == ["all", "gpu"]
+    node_watch.observe(second, "DELETED")
+    assert node_watch.flush() == ["all", "gpu"]
+
+    node_watch.observe(_node(os_image="Debian GNU/Linux 12"))
+    assert node_watch.flush() == ["all", "gpu"]
+
+
+def test_node_watch_batches_changes_without_losing_intermediate_eligibility(node_watch):
+    node_watch.observe(_node(), "ADDED")
+    assert node_watch.flush() == ["all", "gpu"]
+    node_watch.images.reset_mock()
+
+    node_watch.observe(_node(pool="cpu"))
+    node_watch.observe(_node(pool="gpu"))
+    node_watch.observe(_node(name="node-2", pool="gpu"), "ADDED")
+
+    assert node_watch.flush() == ["all", "gpu", "cpu"]
+    node_watch.images.assert_called_once()
+
+
 def test_reconcile_registry_unreachable_sets_condition(monkeypatch):
     monkeypatch.setattr(_main, "_load_k8s_config", lambda: None)
     monkeypatch.setattr(_main._crd, "operator_namespace", lambda: "vgpu-driver-operator")

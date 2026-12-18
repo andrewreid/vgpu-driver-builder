@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from threading import Lock, Timer
 from typing import Any
 
 import kopf  # type: ignore[import-untyped]
@@ -29,12 +31,6 @@ from vgpu_driver_operator import registry as _registry
 GROUP = "vgpu.flatcar.io"
 VERSION = "v1alpha1"
 PLURAL = "vgpudriverimages"
-
-log = logging.getLogger(__name__)
-
-# Module-level debounce state: node name → timestamp of last event.
-_node_event_times: dict[str, float] = {}
-_DEBOUNCE_SECONDS = 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -88,45 +84,57 @@ def reconcile(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _DiscoveredNode:
+    version: str
+    labels: dict[str, str]
+
+
+type _NodeChange = tuple[_DiscoveredNode | None, _DiscoveredNode | None]
+
+_pending_node_changes: list[_NodeChange] = []
+_node_watch_lock = Lock()
+_DEBOUNCE_SECONDS = 5.0
+
+
 @kopf.on.event("", "v1", "nodes")
-def on_node_event(event: dict, logger: logging.Logger, **_: Any) -> None:
-    """Debounced node-event handler.
-
-    When a node changes, wait 5 s and, if no newer event has arrived for that
-    node, trigger a reconcile of every VGPUDriverImage by touching them with
-    an annotation.
-    """
-    obj = event.get("object") or {}
-    node_name: str = (obj.get("metadata") or {}).get("name", "")
-    if not node_name:
+def on_node_event(event: dict, memo: kopf.Memo, logger: logging.Logger, **_: Any) -> None:
+    """Queue changes to the inputs that a node supplies to Flatcar discovery."""
+    node = event["object"]
+    version = _flatcar.flatcar_version_from_node(node)
+    labels = (node.get("metadata") or {}).get("labels") or {}
+    current = _DiscoveredNode(version, dict(labels)) if version else None
+    previous = memo.get("discovered_node")
+    if event["type"] == "DELETED":
+        previous = previous or current
+        current = None
+    if previous == current:
         return
+    memo.discovered_node = current
 
-    import time
-
-    now = time.monotonic()
-    _node_event_times[node_name] = now
-
-    # Run the debounce in a background thread via asyncio (kopf event handlers
-    # are synchronous; spawn a thread-based sleep).
-    import threading
-
-    def _debounced() -> None:
-        import time as _time
-        _time.sleep(_DEBOUNCE_SECONDS)
-        if _node_event_times.get(node_name) != now:
-            # A newer event arrived — let that one do the work.
-            return
-        try:
-            _touch_all_vgpu_driver_images(logger)
-        except Exception as exc:
-            log.exception("on_node_event: _touch_all_vgpu_driver_images raised: %s", exc)
-
-    t = threading.Thread(target=_debounced, daemon=True)
-    t.start()
+    with _node_watch_lock:
+        # Keep each change so an intermediate state seen by a reconcile is
+        # corrected even if the node changes back before this batch runs.
+        start_timer = not _pending_node_changes
+        _pending_node_changes.append((previous, current))
+        if start_timer:
+            timer = Timer(_DEBOUNCE_SECONDS, _flush_node_changes, args=(logger,))
+            timer.daemon = True
+            timer.start()
 
 
-def _touch_all_vgpu_driver_images(logger: logging.Logger) -> None:
-    """Patch a touch-annotation on every VGPUDriverImage to trigger reconcile."""
+def _version_for_selector(node: _DiscoveredNode | None, selector: dict[str, str]) -> str | None:
+    if node is not None and all(node.labels.get(key) == value for key, value in selector.items()):
+        return node.version
+    return None
+
+
+def _flush_node_changes(logger: logging.Logger) -> None:
+    """Trigger one reconcile per image whose matching nodes or versions changed."""
+    with _node_watch_lock:
+        changes = _pending_node_changes.copy()
+        _pending_node_changes.clear()
+
     try:
         _load_k8s_config()
         custom_api = client.CustomObjectsApi()
@@ -138,7 +146,14 @@ def _touch_all_vgpu_driver_images(logger: logging.Logger) -> None:
     ts = datetime.now(tz=timezone.utc).isoformat()
     for obj in objects:
         obj_name = (obj.get("metadata") or {}).get("name", "")
-        if not obj_name:
+        flatcar_cfg = (obj.get("spec") or {}).get("flatcar") or {}
+        if not obj_name or not flatcar_cfg.get("discoverFromNodes", True):
+            continue
+        selector = flatcar_cfg.get("nodeSelector") or {}
+        if not any(
+            _version_for_selector(before, selector) != _version_for_selector(after, selector)
+            for before, after in changes
+        ):
             continue
         try:
             custom_api.patch_cluster_custom_object(
